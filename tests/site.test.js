@@ -21,8 +21,15 @@ async function until(fn, ms = 2000) {
   return false;
 }
 
+// No role is open since Lucas's pause of 2026-12-04, so the real page hides the form and offers no role. The flow
+// tests still have to guard the form for the day a role reopens: they run the real page with the switch turned on
+// and two roles put back. The tests under "paused" use the page exactly as it ships.
+const CLOSED_SWITCH = 'var ROLES_OPEN = false;';
+const reopened = (html) => html.replace(CLOSED_SWITCH, 'var ROLES_OPEN = true;').replace('<option>Not sure, whichever role fits me</option>',
+  '<option>Direct Support Professional, full time</option><option>Case Manager</option>$&');
+
 // backend(body) returns: an object (JSON answer), 'hang', 'throw' or 'html'. status: object, 404, 'bad', 'throw', 'hang'.
-function page({search = '', status = {accepting: true}, backend = () => ({ok: true, receipt: 'X', v: 2}), timeouts} = {}) {
+function page({search = '', status = {accepting: true}, backend = () => ({ok: true, receipt: 'X', v: 2}), timeouts, asShipped = false} = {}) {
   const calls = [];
   const fetch = (url, opts = {}) => {
     url = String(url);
@@ -46,7 +53,7 @@ function page({search = '', status = {accepting: true}, backend = () => ({ok: tr
     if (FORM_POST.test(url)) return Promise.resolve({type: 'opaque', ok: false, status: 0});   // no-cors hides a 403 too
     return Promise.reject(new Error('unexpected fetch ' + url));
   };
-  const dom = new JSDOM(HTML, {
+  const dom = new JSDOM(asShipped ? HTML : reopened(HTML), {
     url: 'https://labasecareers.com/' + search, runScripts: 'dangerously', pretendToBeVisual: true,
     beforeParse(w) {
       w.fetch = fetch;
@@ -91,7 +98,7 @@ test('#1 the old backend and a Form that silently rejects (403 behind no-cors) n
   assert.ok(await until(() => p.shown('thanks') || p.$('msg').textContent));
   assert.notEqual(p.$('thanks').querySelector('h2').textContent.trim(), 'Got it, thank you');
   assert.match(p.$('thanks').textContent, /could not confirm/i);
-  assert.match(p.$('thanks').textContent, /\(319\) 777-8705/);
+  assert.match(p.$('thanks').innerHTML, /mailto:hello@labaseliving\.com/);
   assert.equal(formPosts(p).length, 1, 'with the old backend the page still posts the Form so nobody is lost');
 });
 
@@ -117,7 +124,7 @@ test('#1 a rejected application shows the fallback, keeps every answer and lets 
   assert.ok(await until(() => p.$('msg').textContent));
   assert.equal(p.shown('thanks'), false);
   assert.match(p.$('msg').textContent, /did not go through/);
-  assert.match(p.$('msg').innerHTML, /tel:\+13197778705/);
+  assert.match(p.$('msg').innerHTML, /mailto:hello@labaseliving\.com/);
   assert.match(p.$('msg').innerHTML, /viewform/);
   assert.ok(keptTyping(p));
   assert.equal(p.$('go').disabled, false);
@@ -238,7 +245,7 @@ const sentSource = async (search) => {
 test('#13 every ?s= link used in jobs.xml is attributed, and only Form options are ever sent as the source', async () => {
   const options = SCHEMA['481921958'].options;
   const keys = [...new Set([...JOBS.matchAll(/labasecareers\.com\/\?s=(\w+)/g)].map((m) => m[1]))];
-  assert.deepEqual(keys, ['feed']);
+  assert.ok(keys.every((k) => k === 'feed'));   // none while no role is in the feed
   for (const k of keys) {
     const s = await sentSource('?s=' + k);
     assert.ok(options.includes(s.source), `${k} sent "${s.source}", not a Form option: Google would reject the row`);
@@ -270,7 +277,8 @@ test('#9 every entry id and every answer value on the page exists on the Form', 
 
 test('#15 every posting is on the page, in the select, in jobs.xml and in the hero line, with the same starting pay', () => {
   const p = page();
-  const ld = JSON.parse(p.doc.querySelector('script[type="application/ld+json"], script[type="application/x-paused-ld+json"]').textContent);
+  const block = p.doc.querySelector('script[type="application/ld+json"], script[type="application/x-paused-ld+json"]');
+  const ld = block ? JSON.parse(block.textContent) : [];
   const titles = ld.map((j) => j.title).sort();
   const cards = [...p.doc.querySelectorAll('.role:not(.alt) h3')].map((h) => h.textContent.trim()).sort();
   const feed = [...new Set([...JOBS.matchAll(/<title><!\[CDATA\[(.*?)\]\]><\/title>/g)].map((m) => m[1]))].sort();
@@ -301,6 +309,7 @@ test('#21 host home pay is "often tax free" everywhere it is mentioned', () => {
   const p = page();
   const text = p.doc.documentElement.innerHTML + JOBS;
   const all = [...text.matchAll(/(\w+) tax free/g)].map((m) => m[1]);
+  if (!/Host Home Provider/.test(text)) return;   // not posted while paused
   assert.ok(all.length >= 2);
   assert.deepEqual([...new Set(all)], ['often']);
 });
@@ -313,4 +322,38 @@ test('no applicant-facing text promises a time to hear back', () => {
     const hit = text.match(promise);
     assert.equal(hit, null, name + ' promises timing: "' + (hit && hit[0]) + '"');
   }
+});
+
+// ---- paused: the signed retainer (section 2) pauses the page the day Lucas asks. It showed five paused roles until 12-22. ----
+// Reopening a role: take it out of PAUSED and set ROLES_OPEN to true in the same commit that puts it back on the page.
+const PAUSED = ['Direct Support Professional', 'Overnight Residential Support Staff', 'Host Home Provider', 'Case Manager',
+                'Remote Support Professional', 'Administrative Assistant'];
+
+test('paused roles are offered nowhere: page text, select, Google job data, job feed', () => {
+  const p = page({asShipped: true});
+  p.doc.querySelectorAll('script:not([type*="json"])').forEach((x) => x.remove());   // the form's own code names two roles
+  const seen = p.doc.documentElement.outerHTML;
+  for (const r of PAUSED) {
+    assert.ok(!seen.includes(r), `${r} is on the page`);
+    assert.ok(!JOBS.includes(r), `${r} is in jobs.xml`);
+  }
+  assert.doesNotMatch(HTML, /JobPosting|we are hiring|we're hiring/i);
+});
+
+test('with no role open the visitor sees the paused panel, never the form, whatever status.json does', async () => {
+  for (const status of [{accepting: true}, 404, 'throw', 'hang']) {
+    const p = page({asShipped: true, status, timeouts: {status: 30}});
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(p.shown('closed'), true, String(status));
+    assert.equal(p.$('formwrap').style.display, 'none', String(status));
+    assert.ok([...p.doc.querySelectorAll('a[href="#apply"]')].every((a) => a.style.display === 'none'), String(status));
+  }
+});
+
+test('nobody is sent to the main phone line while it is unanswered (Lucas 2026-12-21)', () => {
+  const status = fs.readFileSync(path.join(ROOT, 'status.json'), 'utf8');
+  for (const [name, text] of [['index.html', HTML], ['jobs.xml', JOBS], ['status.json', status]]) {
+    assert.doesNotMatch(text, /777.?8705|tel:/, name);
+  }
+  assert.match(HTML, /mailto:hello@labaseliving\.com/);
 });
